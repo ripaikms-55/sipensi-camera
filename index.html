@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14294a">
+  <title>Pemindai QR SIPENSI · MTSS MA'HADUL ISLAM</title>
+  <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    :root{--navy:#14294a;--blue:#316de0;--ink:#17243b;--muted:#728096;--line:#e6ebf2;--green:#159a70;--red:#d84e5b}
+    *{box-sizing:border-box}body{margin:0;background:#f4f7fb;color:var(--ink);font:15px system-ui,-apple-system,Segoe UI,sans-serif;padding:18px}
+    .wrap{max-width:760px;margin:0 auto}.head{background:linear-gradient(135deg,#14294a,#244c80);color:#fff;border-radius:18px;padding:20px;margin-bottom:15px}
+    .brand{font-weight:800;font-size:20px;letter-spacing:.2px}.sub{color:#c7d6e9;font-size:12px;margin-top:4px}.card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 8px 28px #1a33520c}
+    .meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.pill{background:#ffffff1d;border-radius:30px;padding:6px 10px;font-size:12px;color:#e4edfb}
+    #reader{width:100%;max-width:620px;margin:auto;overflow:hidden;border-radius:12px}#reader video{object-fit:cover;border-radius:12px}
+    .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.btn{border:0;border-radius:10px;padding:12px 15px;font-weight:700;background:#eaf0f8;color:#243b5c;cursor:pointer}.btn.primary{background:var(--blue);color:white}.btn.stop{background:#fff0f1;color:#b83e4a}.btn:disabled{opacity:.55;cursor:not-allowed}
+    .status{border-radius:12px;padding:14px;background:#edf3ff;color:#2d5599;line-height:1.5;margin-top:12px}.status.good{background:#e9f8f1;color:#13734f}.status.bad{background:#fff0f1;color:#b83e4a}
+    .student{font-size:21px;font-weight:800;margin:4px 0}.small{font-size:12px;color:var(--muted);line-height:1.6}.hidden{display:none!important}.flash{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:10;width:min(92vw,520px);background:#15365e;color:#fff;border-radius:14px;padding:14px 17px;box-shadow:0 12px 34px #0003;animation:pop .15s ease-out}.flash.bad{background:#9e3340}.flash strong{display:block;font-size:17px;margin-bottom:3px}.flash small{color:#d8e6f6}@keyframes pop{from{opacity:0;transform:translate(-50%,10px)}to{opacity:1;transform:translate(-50%,0)}}
+    @media(max-width:520px){body{padding:10px}.head{padding:16px}.card{padding:12px}.actions .btn{flex:1}}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header class="head">
+    <div class="brand">SIPENSI · PEMINDAI QR</div>
+    <div class="sub">MTSS MA'HADUL ISLAM · Halaman kamera mandiri</div>
+    <div class="meta"><span class="pill" id="classLabel">Kelas: mengikuti aplikasi</span><span class="pill" id="dateLabel">Tanggal: -</span><span class="pill" id="connection">Menghubungkan…</span></div>
+  </header>
+  <section class="card">
+    <h2 style="margin:0 0 12px;font-size:17px">Kamera Pemindai</h2>
+    <div id="reader"></div>
+    <div class="actions">
+      <button class="btn primary" id="startBtn" type="button">Aktifkan Kamera</button>
+      <button class="btn stop" id="stopBtn" type="button">Hentikan Kamera</button>
+    </div>
+    <div id="status" class="status">Menghubungkan ke aplikasi SIPENSI…</div>
+    <p class="small">Izinkan akses kamera saat browser meminta izin. Untuk smartphone, gunakan Chrome atau Safari dan pilih kamera belakang. Biarkan tab ini terbuka selama absensi.</p>
+  </section>
+  <section class="card">
+    <div style="font-weight:800;margin-bottom:5px">Hasil pemindaian terakhir</div>
+    <div id="result" class="small">Belum ada QR yang dipindai.</div>
+  </section>
+</div>
+<script>
+(() => {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const openerOrigin = params.get('openerOrigin') || '';
+  const nonce = params.get('nonce') || '';
+  const $ = id => document.getElementById(id);
+  let scanner = null, running = false, flashTimer = null, qrMissingTimer = null;
+  const recentScans = new Map(), inFlightScans = new Set(), completedScans = new Set();
+  let currentlyVisibleCode = '', lastQrSeenAt = 0;
+
+  const setStatus = (message, kind='') => { $('status').className = 'status' + (kind ? ' '+kind : ''); $('status').textContent = message; };
+  function send(type, payload={}) {
+    if (!window.opener || window.opener.closed || !openerOrigin || !nonce) return false;
+    window.opener.postMessage(Object.assign({type, nonce}, payload), openerOrigin);
+    return true;
+  }
+  $('classLabel').textContent = 'Kelas: ' + (params.get('classLabel') || 'Mengikuti aplikasi');
+  $('dateLabel').textContent = 'Tanggal: ' + (params.get('date') || '-');
+  if (!openerOrigin || !nonce) {
+    $('connection').textContent = 'Tidak terhubung';
+    setStatus('Halaman ini harus dibuka melalui tombol Mulai Absensi dari aplikasi SIPENSI.', 'bad');
+    $('startBtn').disabled = true;
+    return;
+  }
+  $('connection').textContent = 'Terhubung ke aplikasi';
+  send('SIPENSI_SCANNER_READY');
+  setStatus('Pemindai terhubung. Kamera akan dimulai otomatis bila browser mengizinkan.');
+
+  function releaseCodeAfterCameraMoves() {
+    if (!currentlyVisibleCode || qrMissingTimer) return;
+    const code = currentlyVisibleCode;
+    qrMissingTimer = setTimeout(() => {
+      qrMissingTimer = null;
+      if (currentlyVisibleCode === code && Date.now() - lastQrSeenAt >= 950) {
+        // Kartu sudah tidak terlihat. Lepas kunci lokal agar kartu yang sama dapat dipindai ulang.
+        // Backend tetap menjadi penjaga utama: scan kedua menghasilkan notifikasi duplikat, bukan baris baru.
+        completedScans.delete(code);
+        recentScans.delete(code);
+        currentlyVisibleCode = '';
+      }
+    }, 1050);
+  }
+  function onQrFailure() { releaseCodeAfterCameraMoves(); }
+  function onQrSuccess(decodedText) {
+    const decoded = String(decodedText || '').trim();
+    if (!decoded) return;
+    const now = Date.now();
+    if (qrMissingTimer) { clearTimeout(qrMissingTimer); qrMissingTimer = null; }
+    if (currentlyVisibleCode && currentlyVisibleCode !== decoded) {
+      completedScans.delete(currentlyVisibleCode);
+      recentScans.delete(currentlyVisibleCode);
+    }
+    currentlyVisibleCode = decoded;
+    lastQrSeenAt = now;
+    const last = recentScans.get(decoded) || 0;
+    if (completedScans.has(decoded) || inFlightScans.has(decoded) || now - last < 500) return;
+    recentScans.set(decoded, now);
+    inFlightScans.add(decoded);
+    const sent = send('SIPENSI_QR_SCAN', {decodedText:decoded});
+    if (!sent) {
+      inFlightScans.delete(decoded);
+      setStatus('Koneksi aplikasi terputus. Buka kembali halaman pemindai dari SIPENSI.', 'bad');
+      return;
+    }
+    setStatus('QR terbaca. Memproses absensi; kamera tetap siap untuk siswa berikutnya.', 'good');
+  }
+  async function startScanner() {
+    if (running) return;
+    if (!window.Html5Qrcode) {
+      setStatus('Library pemindai tidak berhasil dimuat. Periksa koneksi internet lalu muat ulang tab ini.', 'bad');
+      send('SIPENSI_SCANNER_ERROR', {message:'Library pemindai QR tidak berhasil dimuat.'});
+      return;
+    }
+    $('startBtn').disabled = true;
+    setStatus('Meminta izin kamera…');
+    try {
+      scanner = new Html5Qrcode('reader', {verbose:false, formatsToSupport:[Html5QrcodeSupportedFormats.QR_CODE], experimentalFeatures:{useBarCodeDetectorIfSupported:true}});
+      let cameraConfig = {facingMode:'environment'};
+      try {
+        const devices = await Html5Qrcode.getCameras();
+        const back = devices.find(d => /back|rear|environment|belakang/i.test(d.label || '')) || devices[devices.length-1];
+        if (back && back.id) cameraConfig = back.id;
+      } catch (e) { /* Gunakan facingMode bila daftar kamera tidak dapat dibaca. */ }
+      await scanner.start(cameraConfig, {fps:25, qrbox:(viewW,viewH)=>{
+        const size=Math.max(190,Math.min(300,Math.floor(Math.min(viewW,viewH)*0.66)));return {width:size,height:size};
+      }, aspectRatio:1.0, disableFlip:false, rememberLastUsedCamera:true}, onQrSuccess, onQrFailure);
+      running = true;
+      setStatus('Kamera aktif. Arahkan QR Code siswa ke kotak pemindai.', 'good');
+      $('startBtn').textContent = 'Kamera Aktif';
+    } catch (err) {
+      scanner = null; running = false; $('startBtn').disabled = false;
+      const message = (err && err.message) ? err.message : String(err);
+      setStatus('Kamera tidak dapat diaktifkan: '+message+'. Pastikan izin kamera diberikan dan halaman dibuka melalui HTTPS.', 'bad');
+      send('SIPENSI_SCANNER_ERROR', {message});
+    }
+  }
+  function flashResult(msg) {
+    let el = $('flashResult');
+    if (!el) { el=document.createElement('div'); el.id='flashResult'; document.body.appendChild(el); }
+    el.className = 'flash' + (msg.ok ? '' : ' bad');
+    const title=document.createElement('strong'); title.textContent=(msg.ok?'✓ ':'')+(msg.studentName||'Hasil scan');
+    const text=document.createElement('div'); text.textContent=msg.message||'';
+    const meta=document.createElement('small'); meta.textContent=[msg.className,msg.nis,msg.status,msg.time].filter(Boolean).join(' · ');
+    el.replaceChildren(title,text,meta);
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer=setTimeout(()=>{if(el.parentNode)el.remove();},2200);
+    $('result').textContent=[msg.studentName,msg.className,msg.nis,msg.status,msg.time,msg.message].filter(Boolean).join(' · ');
+  }
+  window.addEventListener('message', event => {
+    if (event.source !== window.opener || event.origin !== openerOrigin) return;
+    const msg=event.data||{}; if(msg.nonce!==nonce)return;
+    if(msg.type==='SIPENSI_SCAN_ACK') {
+      setStatus('QR diterima aplikasi. Kamera tetap memindai; hasil akhir akan ditampilkan setelah server memeriksa data.', 'good');
+      return;
+    }
+    if(msg.type==='SIPENSI_SCAN_RESULT') {
+      const decoded=String(msg.decodedText||'').trim();
+      if(decoded) {
+        inFlightScans.delete(decoded);
+        // Kunci hanya selama QR masih berada di depan kamera. Setelah kartu diangkat,
+        // scan ulang akan dikirim lagi dan dicek duplikasinya oleh server.
+        if(currentlyVisibleCode===decoded) completedScans.add(decoded);
+      }
+      flashResult(msg);
+      setStatus(msg.code==='DUPLICATE' ? 'Siswa sudah absen hari ini. Tidak ada baris baru yang dibuat. Siap memindai siswa berikutnya.' : 'Kamera aktif dan siap memindai siswa berikutnya.', msg.code==='DUPLICATE'?'bad':'good');
+      return;
+    }
+    if(msg.type==='SIPENSI_STOP_SCANNER') stopScanner();
+  });
+  async function stopScanner() {
+    if (scanner && running) { try { await scanner.stop(); await scanner.clear(); } catch(e) {} }
+    scanner=null; running=false;
+    if(qrMissingTimer){clearTimeout(qrMissingTimer);qrMissingTimer=null;}
+    recentScans.clear();inFlightScans.clear();completedScans.clear();currentlyVisibleCode='';lastQrSeenAt=0;
+    $('startBtn').disabled=false;$('startBtn').textContent='Aktifkan Kamera';
+    setStatus('Kamera dihentikan.');
+  }
+  $('startBtn').addEventListener('click', startScanner);
+  $('stopBtn').addEventListener('click', stopScanner);
+  window.addEventListener('load',()=>setTimeout(()=>{startScanner().catch(()=>{});},500));
+})();
+</script>
+</body>
+</html>
